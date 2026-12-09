@@ -2,9 +2,10 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"time"
-
-	"github.com/pkg/errors"
 
 	"gorm.io/gorm"
 
@@ -59,9 +60,12 @@ func Initialize(runCtx context.Context, opts *ConnectionOptions) <-chan struct{}
 			defer logging.LogInfof("database connection closed")
 		}()
 
-		err = runMigration(conn, opts.MigrationFunc, opts.MigrationVersion, opts.MigrationStartFromZero)
+		err = runMigrationWithOptions(runCtx, conn, opts)
 		if err != nil {
-			if opts.MigrationHaltOnError {
+			if opts.MigrationHaltOnError || opts.VersionedMigrationFunc != nil {
+				if sqlDB, closeErr := conn.DB(); closeErr == nil {
+					_ = sqlDB.Close()
+				}
 				logging.LogErrorf(err, "database migration failed - aborting")
 				return
 			}
@@ -148,29 +152,47 @@ func retryExponential(runCtx context.Context, attempts uint, waitPeriod time.Dur
 	return conn, nil
 }
 
-// runMigration Executes Migrations on the database
-func runMigration(conn *gorm.DB, migFn MigrationFunc, migrationVersion uint, startFromZero bool) error {
+// runMigrationWithOptions keeps legacy behavior separate from the opt-in versioned runner.
+func runMigrationWithOptions(ctx context.Context, conn *gorm.DB, opts *ConnectionOptions) error {
 	if conn == nil {
-		logging.LogErrorf(ErrDBConnection, "MigrateDB() - db handle is nil")
 		return ErrDBConnection
 	}
-	// Run GORM automigrations as supplied by service
-	err := migFn(conn)
-	if err != nil {
-		return err
+	if opts.MigrationFunc != nil && opts.VersionedMigrationFunc != nil {
+		return errors.New("both MigrationFunc (legacy) and VersionedMigrationFunc are set; configure only one")
 	}
-
+	if opts.MigrationVersion == 0 {
+		if opts.VersionedMigrationFunc != nil {
+			return opts.VersionedMigrationFunc(conn.WithContext(ctx), 0)
+		}
+		if opts.MigrationFunc != nil {
+			return opts.MigrationFunc(conn.WithContext(ctx))
+		}
+		return nil
+	}
+	if opts.VersionedMigrationFunc != nil {
+		if opts.MinimumMigrationVersion > opts.MigrationVersion {
+			return fmt.Errorf("minimum migration version %d exceeds target %d", opts.MinimumMigrationVersion, opts.MigrationVersion)
+		}
+		return runMigrationVersioned(ctx, conn, opts)
+	}
 	sqlDB, err := conn.DB()
 	if err != nil {
-		logging.LogErrorf(err, "error getting sql DB")
 		return err
 	}
+	return runMigrationLegacy(sqlDB, conn, opts.MigrationFunc, opts.MigrationVersion, opts.MigrationStartFromZero)
+}
 
-	// Run manual migrations defined in sql scripts if needed
-	if migrationVersion > 0 {
-		migration := migrate.NewMigration(sqlDB, migrationsSource, migrationsTable, logging.Logger())
-		err = migration.MigrateDB(context.Background(), migrationVersion, startFromZero)
+func runMigrationLegacy(sqlDB *sql.DB, conn *gorm.DB, legacyFn MigrationFunc, migrationVersion uint, startFromZero bool) error {
+	// Preserve legacy behavior: AutoMigrate once, then SQL migrations via golang-migrate.
+	if legacyFn != nil {
+		if err := legacyFn(conn); err != nil {
+			return err
+		}
 	}
 
-	return err
+	if migrationVersion == 0 {
+		return nil
+	}
+	migration := migrate.NewMigration(sqlDB, migrationsSource, migrationsTable, logging.Logger())
+	return migration.MigrateDB(context.Background(), migrationVersion, startFromZero)
 }

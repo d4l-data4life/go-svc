@@ -3,8 +3,11 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	stderrors "errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -21,11 +24,21 @@ const (
 	setupScriptName   = "setup.sql"
 	fdwUpScriptName   = "fdw.up.sql"
 	fdwDownScriptName = "fdw.down.sql"
+	beforeUpSuffix    = ".before.up.sql"
+	afterUpSuffix     = ".after.up.sql"
+	beforeSuffix      = ".before.sql"
+	afterSuffix       = ".after.sql"
 )
+
+// ErrNilVersion is returned when no migration version is set in the database.
+var ErrNilVersion = migrate.ErrNilVersion
 
 // Migration is the struct that holds the information needed for migrating a database.
 type Migration struct {
-	db              *sql.DB
+	db       *sql.DB
+	executor interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	}
 	migrationTable  string
 	foreignDatabase *ForeignDatabase
 	sourceFolder    string
@@ -83,11 +96,48 @@ func (m *Migration) MigrateDB(ctx context.Context, migrationVersion uint, startF
 		return errors.Wrap(err, "could not run the fdw.up script")
 	}
 
+	if err := m.MigrateToVersion(ctx, migrationVersion, startFromZero); err != nil {
+		return err
+	}
+
+	if err := m.execute(ctx, fdwDownScriptName, m.foreignDatabase); err != nil { // execute fdw.down
+		return errors.Wrap(err, "could not run the fdw.down script")
+	}
+
+	return nil
+}
+
+// ExecuteSetup runs the setup.sql script if present.
+func (m *Migration) ExecuteSetup(ctx context.Context) error {
+	if err := m.execute(ctx, setupScriptName, nil); err != nil {
+		return errors.Wrap(err, "could not run the setup script")
+	}
+	return nil
+}
+
+// ExecuteFdwUp runs the fdw.up.sql script if present.
+func (m *Migration) ExecuteFdwUp(ctx context.Context) error {
+	if err := m.execute(ctx, fdwUpScriptName, m.foreignDatabase); err != nil {
+		return errors.Wrap(err, "could not run the fdw.up script")
+	}
+	return nil
+}
+
+// ExecuteFdwDown runs the fdw.down.sql script if present.
+func (m *Migration) ExecuteFdwDown(ctx context.Context) error {
+	if err := m.execute(ctx, fdwDownScriptName, m.foreignDatabase); err != nil {
+		return errors.Wrap(err, "could not run the fdw.down script")
+	}
+	return nil
+}
+
+// MigrateInstance creates a golang-migrate instance for the current source folder.
+func (m *Migration) MigrateInstance() (*migrate.Migrate, error) {
 	driver, err := postgres.WithInstance(m.db, &postgres.Config{
 		MigrationsTable: m.migrationTable,
 	})
 	if err != nil {
-		return errors.Wrap(err, "error creating database driver")
+		return nil, errors.Wrap(err, "error creating database driver")
 	}
 
 	mpg, err := migrate.NewWithDatabaseInstance(
@@ -96,11 +146,20 @@ func (m *Migration) MigrateDB(ctx context.Context, migrationVersion uint, startF
 		driver,
 	)
 	if err != nil {
-		return errors.Wrap(err, "error creating migrate instance")
+		return nil, errors.Wrap(err, "error creating migrate instance")
+	}
+	return mpg, nil
+}
+
+// MigrateToVersion runs golang-migrate without setup/fdw scripts.
+func (m *Migration) MigrateToVersion(ctx context.Context, migrationVersion uint, startFromZero bool) error {
+	mpg, err := m.MigrateInstance()
+	if err != nil {
+		return err
 	}
 
 	_, _, err = mpg.Version()
-	if errors.Is(err, migrate.ErrNilVersion) && !startFromZero {
+	if stderrors.Is(err, migrate.ErrNilVersion) && !startFromZero {
 		// no migration information in the database, so it's a fresh database
 		// and the data model is already the latest one set up Gorm automigrations
 		// nolint: gosec
@@ -121,10 +180,6 @@ func (m *Migration) MigrateDB(ctx context.Context, migrationVersion uint, startF
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("migration to v%d skipped: database locked by another instance", migrationVersion))
 	default:
 		return errors.Wrap(err, fmt.Sprintf("error migrating database to v%d", migrationVersion))
-	}
-
-	if err := m.execute(ctx, fdwDownScriptName, m.foreignDatabase); err != nil { // execute fdw.down
-		return errors.Wrap(err, "could not run the fdw.down script")
 	}
 
 	return nil
@@ -174,11 +229,43 @@ func (m *Migration) execute(ctx context.Context, filename string, templateData i
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("nothing to execute for script %q", filename))
 		return nil
 	}
-	_, err = m.db.ExecContext(ctx, sql)
+	_, err = m.executeSQL(ctx, sql)
 	if err == nil {
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("successfully executed script %q", filename))
 	}
 	return err
+}
+
+// ExecuteBeforeUp runs a versioned before migration if present.
+func (m *Migration) ExecuteBeforeUp(ctx context.Context, migrationVersion uint) (bool, error) {
+	filename, err := findBeforeUpFile(m.sourceFolder, migrationVersion)
+	if err != nil {
+		return false, errors.Wrap(err, "could not scan for before migration")
+	}
+	if filename == "" {
+		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("no before migration found for version %d - skipped", migrationVersion))
+		return false, nil
+	}
+	if err := m.execute(ctx, filename, nil); err != nil {
+		return false, errors.Wrap(err, fmt.Sprintf("could not run before migration %q", filename))
+	}
+	return true, nil
+}
+
+// ExecuteAfterUp runs a versioned after migration if present.
+func (m *Migration) ExecuteAfterUp(ctx context.Context, migrationVersion uint) (bool, error) {
+	filename, err := findAfterUpFile(m.sourceFolder, migrationVersion)
+	if err != nil {
+		return false, errors.Wrap(err, "could not scan for after migration")
+	}
+	if filename == "" {
+		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("no after migration found for version %d - skipped", migrationVersion))
+		return false, nil
+	}
+	if err := m.execute(ctx, filename, nil); err != nil {
+		return false, errors.Wrap(err, fmt.Sprintf("could not run after migration %q", filename))
+	}
+	return true, nil
 }
 
 func fileExists(path string) (bool, error) {
@@ -192,4 +279,121 @@ func fileExists(path string) (bool, error) {
 	}
 	// file may exists but os.Stat fails for other reasons (eg. permission, failing disk)
 	return false, err
+}
+
+func findBeforeUpFile(sourceFolder string, migrationVersion uint) (string, error) {
+	return findHookFile(sourceFolder, migrationVersion, beforeUpSuffix, beforeSuffix, "before")
+}
+
+func findAfterUpFile(sourceFolder string, migrationVersion uint) (string, error) {
+	return findHookFile(sourceFolder, migrationVersion, afterUpSuffix, afterSuffix, "after")
+}
+
+type hookFileKind uint8
+
+const (
+	hookFileNone hookFileKind = iota
+	hookFileUp
+	hookFilePlain
+)
+
+func findHookFile(sourceFolder string, migrationVersion uint, suffixUp, suffixPlain, hookName string) (string, error) {
+	entries, err := os.ReadDir(sourceFolder)
+	if err != nil {
+		return "", err
+	}
+	foundUp, foundPlain, err := scanHookFiles(entries, migrationVersion, suffixUp, suffixPlain, hookName)
+	if err != nil {
+		return "", err
+	}
+	if foundUp != "" && foundPlain != "" {
+		return "", fmt.Errorf("conflicting %s migrations found for version %d: %q and %q", hookName, migrationVersion, foundUp, foundPlain)
+	}
+	if foundUp != "" {
+		return foundUp, nil
+	}
+	return foundPlain, nil
+}
+
+func scanHookFiles(entries []os.DirEntry, migrationVersion uint, suffixUp, suffixPlain, hookName string) (string, string, error) {
+	var foundUp string
+	var foundPlain string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		kind, ok := classifyHookFile(name, migrationVersion, suffixUp, suffixPlain)
+		if !ok {
+			continue
+		}
+		switch kind {
+		case hookFileUp:
+			if foundUp != "" && foundUp != name {
+				return "", "", fmt.Errorf(
+					"multiple %s migrations found for version %d: %q and %q",
+					hookName,
+					migrationVersion,
+					foundUp,
+					name,
+				)
+			}
+			foundUp = name
+		case hookFilePlain:
+			if foundPlain != "" && foundPlain != name {
+				return "", "", fmt.Errorf(
+					"multiple %s migrations found for version %d: %q and %q",
+					hookName,
+					migrationVersion,
+					foundPlain,
+					name,
+				)
+			}
+			foundPlain = name
+		default:
+			continue
+		}
+	}
+	return foundUp, foundPlain, nil
+}
+
+func classifyHookFile(filename string, migrationVersion uint, suffixUp, suffixPlain string) (hookFileKind, bool) {
+	switch {
+	case strings.HasSuffix(filename, suffixUp):
+		version, ok := parseMigrationVersion(filename)
+		return hookFileUp, ok && version == migrationVersion
+	case strings.HasSuffix(filename, suffixPlain):
+		version, ok := parseMigrationVersion(filename)
+		return hookFilePlain, ok && version == migrationVersion
+	default:
+		return hookFileNone, false
+	}
+}
+
+func parseMigrationVersion(filename string) (uint, bool) {
+	base := filepath.Base(filename)
+	sep := strings.Index(base, "_")
+	if sep <= 0 {
+		return 0, false
+	}
+	versionStr := base[:sep]
+	if len(versionStr) == 0 {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(versionStr, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint(parsed), true
+}
+
+// NewVersionedMigration executes all hook SQL on the connection holding the lock.
+func NewVersionedMigration(conn *sql.Conn, sourceFolder, migrationTable string, log logger) *Migration {
+	return &Migration{executor: conn, sourceFolder: sourceFolder, migrationTable: migrationTable, log: log}
+}
+func (m *Migration) executeSQL(ctx context.Context, script string) (sql.Result, error) {
+	if m.executor != nil {
+		return m.executor.ExecContext(ctx, script)
+	}
+	return m.db.ExecContext(ctx, script)
 }

@@ -18,6 +18,7 @@ import (
 const SSLVerifyFull = "verify-full"
 
 type MigrationFunc func(do *gorm.DB) error
+type VersionedMigrationFunc func(do *gorm.DB, version uint) error
 type DriverFunc func(connectString string, opts *ConnectionOptions) (*gorm.DB, error)
 
 func NewConnection(opts ...ConnectionOption) *ConnectionOptions {
@@ -32,24 +33,26 @@ func NewConnection(opts ...ConnectionOption) *ConnectionOptions {
 }
 
 type ConnectionOptions struct {
-	Debug                  bool
-	MaxConnectionLifetime  time.Duration
-	MaxIdleConnections     int
-	MaxOpenConnections     int
-	Host                   string
-	Port                   string
-	DatabaseName           string
-	DatabaseSchema         string
-	User                   string
-	Password               string
-	SSLMode                string
-	MigrationVersion       uint
-	MigrationStartFromZero bool
-	MigrationHaltOnError   bool
+	Debug                   bool
+	MaxConnectionLifetime   time.Duration
+	MaxIdleConnections      int
+	MaxOpenConnections      int
+	Host                    string
+	Port                    string
+	DatabaseName            string
+	DatabaseSchema          string
+	User                    string
+	Password                string
+	SSLMode                 string
+	MigrationVersion        uint
+	MinimumMigrationVersion uint
+	MigrationStartFromZero  bool
+	MigrationHaltOnError    bool
 	// SSLRootCertPath represents path to a file containing the root-CA used for Postgres server identity validation
 	// The cert is provided by Jenkins on build under default path "/root.ca.pem"
 	SSLRootCertPath        string
 	MigrationFunc          MigrationFunc
+	VersionedMigrationFunc VersionedMigrationFunc
 	DriverFunc             DriverFunc
 	EnableInstrumentation  bool
 	LoggerConfig           logger.Config
@@ -144,6 +147,12 @@ func WithSSLRootCertPath(value string) ConnectionOption {
 func WithMigrationFunc(fn MigrationFunc) ConnectionOption {
 	return func(c *ConnectionOptions) {
 		c.MigrationFunc = fn
+	}
+}
+
+func WithVersionedMigrationFunc(fn VersionedMigrationFunc) ConnectionOption {
+	return func(c *ConnectionOptions) {
+		c.VersionedMigrationFunc = fn
 	}
 }
 
@@ -262,4 +271,10 @@ func TXDBPostgresDriverWithoutSavepoint(connectString string, opts *ConnectionOp
 			SingularTable: false,
 		},
 	})
+}
+
+// WithMinimumMigrationVersion rejects older recorded starting versions in the
+// versioned flow. Empty databases may bootstrap directly to the target.
+func WithMinimumMigrationVersion(version uint) ConnectionOption {
+	return func(c *ConnectionOptions) { c.MinimumMigrationVersion = version }
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 
 	"gorm.io/gorm"
@@ -38,8 +39,18 @@ func InitializeTestPostgres(opts *ConnectionOptions) {
 		logging.LogErrorf(err, "error connecting to testing postgres")
 		db = nil
 	}
-	if opts.MigrationFunc != nil {
-		if err = runMigration(conn, opts.MigrationFunc, opts.MigrationVersion, true); err != nil {
+	if opts.VersionedMigrationFunc != nil {
+		if err = runMigrationWithOptions(context.Background(), conn, opts); err != nil {
+			logging.LogErrorf(err, "test DB migration error")
+			Close()
+			db = nil
+		}
+	} else if opts.MigrationFunc != nil {
+		// Preserve the legacy helper: replay only when a callback is configured,
+		// and retain the connected handle when migration fails.
+		testOpts := *opts
+		testOpts.MigrationStartFromZero = true
+		if err = runMigrationWithOptions(context.Background(), conn, &testOpts); err != nil {
 			logging.LogErrorf(err, "test DB migration error")
 		}
 	}
