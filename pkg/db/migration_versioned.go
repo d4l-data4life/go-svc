@@ -123,7 +123,7 @@ func prepareVersionedMigration(ctx context.Context, migration *migrate.Migration
 	return errors.Join(migration.ExecuteFdwUp(ctx), store.RequireIdle("fdw.up"))
 }
 func validateFreshMigration(ctx context.Context, store *migrate.VersionStore, opts *ConnectionOptions) error {
-	empty, err := store.EmptySchema(ctx)
+	empty, err := store.EmptySchema(ctx, opts.DatabaseSchema)
 	if err != nil {
 		return err
 	}

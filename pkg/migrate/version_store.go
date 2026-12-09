@@ -121,12 +121,18 @@ func (s *VersionStore) SetVersion(ctx context.Context, version uint, dirty bool)
 }
 
 // EmptySchema prevents silently baselining an existing, unversioned application.
-func (s *VersionStore) EmptySchema(ctx context.Context) (bool, error) {
+// It checks the schema holding the migration metadata and, if given, the schema
+// the application's tables live in (they differ when DatabaseSchema is not the
+// connection's current schema).
+func (s *VersionStore) EmptySchema(ctx context.Context, appSchema string) (bool, error) {
+	if appSchema == "" {
+		appSchema = s.schema
+	}
 	var empty bool
 	err := s.Conn.QueryRowContext(ctx, `SELECT NOT EXISTS (
  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
- WHERE n.nspname=$1 AND c.relname<>$2 AND c.relkind IN ('r','p','v','m','f','S')
- )`, s.schema, s.table).Scan(&empty)
+ WHERE n.nspname IN ($1, $3) AND NOT (n.nspname=$1 AND c.relname=$2) AND c.relkind IN ('r','p','v','m','f','S')
+ )`, s.schema, s.table, appSchema).Scan(&empty)
 	return empty, err
 }
 

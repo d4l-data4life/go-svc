@@ -6,18 +6,19 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi"
-
 	"github.com/d4l-data4life/go-svc/pkg/logging"
 )
 
 // ListenAndServe starts the server
-func ListenAndServe(runCtx context.Context, mux *chi.Mux, port string) <-chan struct{} {
-	serverStopped := make(chan struct{})
-
+func ListenAndServe(runCtx context.Context, handler http.Handler, port string) <-chan struct{} {
 	listenAddress := net.JoinHostPort("", port)
 	logging.LogInfof("listeninig on %s", listenAddress)
-	server := &http.Server{Addr: listenAddress, Handler: mux, ReadHeaderTimeout: 0}
+	return serve(runCtx, &http.Server{Addr: listenAddress, Handler: handler, ReadHeaderTimeout: 0})
+}
+
+// serve runs server until runCtx is canceled. The returned channel closes when the server has stopped.
+func serve(runCtx context.Context, server *http.Server) <-chan struct{} {
+	serverStopped := make(chan struct{})
 
 	// goroutine that runs the server
 	go func() {

@@ -171,12 +171,12 @@ func (m *Migration) MigrateToVersion(ctx context.Context, migrationVersion uint,
 
 	err = mpg.Migrate(migrationVersion)
 
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("migration to v%d succeeded", migrationVersion))
-	case migrate.ErrNoChange:
+	case errors.Is(err, migrate.ErrNoChange):
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("migration to v%d skipped: no changes", migrationVersion))
-	case database.ErrLocked:
+	case errors.Is(err, database.ErrLocked):
 		_ = m.log.InfoGeneric(ctx, fmt.Sprintf("migration to v%d skipped: database locked by another instance", migrationVersion))
 	default:
 		return errors.Wrap(err, fmt.Sprintf("error migrating database to v%d", migrationVersion))

@@ -201,6 +201,20 @@ CREATE TRIGGER reject_record BEFORE DELETE ON migrations FOR EACH ROW EXECUTE FU
 		require.NoError(t, conn.Raw("SELECT id FROM existing_data").Scan(&id).Error)
 		require.Equal(t, 42, id)
 	})
+	t.Run("unversioned_populated_application_schema", func(t *testing.T) {
+		cleanMigrationDB(t, conn)
+		// The application's tables live in another schema than the migration
+		// metadata, and the metadata's schema is empty.
+		require.NoError(t, conn.Exec("DROP SCHEMA IF EXISTS app CASCADE; CREATE SCHEMA app").Error)
+		t.Cleanup(func() { conn.Exec("DROP SCHEMA IF EXISTS app CASCADE") })
+		require.NoError(t, conn.Exec("CREATE TABLE app.existing_data (id int); INSERT INTO app.existing_data VALUES (42)").Error)
+		opts := NewConnection(
+			WithMigrationVersion(8),
+			WithDatabaseSchema("app"),
+			WithVersionedMigrationFunc(func(*gorm.DB, uint) error { t.Fatal("callback must not run"); return nil }),
+		)
+		require.ErrorContains(t, runMigrationWithOptions(context.Background(), conn, opts), "populated")
+	})
 	t.Run("zero_replay_below_minimum", func(t *testing.T) {
 		cleanMigrationDB(t, conn)
 		opts := NewConnection(
