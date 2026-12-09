@@ -52,6 +52,7 @@ func OpenVersionStore(ctx context.Context, db *sql.DB, table string) (_ *Version
 	if err = store.acquireLock(ctx, id); err != nil {
 		return nil, err
 	}
+	//nolint:gosec // store.qualified contains only quoted identifiers.
 	query := "CREATE TABLE IF NOT EXISTS " + store.qualified + " (version bigint NOT NULL PRIMARY KEY, dirty boolean NOT NULL)"
 	if _, err = conn.ExecContext(ctx, query); err != nil {
 		return nil, err
